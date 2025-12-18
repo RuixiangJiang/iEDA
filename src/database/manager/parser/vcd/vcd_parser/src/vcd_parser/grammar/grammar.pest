@@ -3,8 +3,8 @@ WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 /* header */
 
 scale_unit   = { "s" | "ms" | "us" | "ns" | "ps" | "fs" }
-scale_number = { ASCII_DIGIT+ }
-scale_text   = { scale_number ~ scale_unit }
+scale_number = @{ ASCII_DIGIT+ }
+scale_text   = { scale_number ~ WHITESPACE* ~ scale_unit }
 
 header_text = _{ (!"$" ~ ANY)+ }
 
@@ -14,7 +14,7 @@ date      = _{ "$date" ~ date_text ~ "$end" }
 version_text = { header_text }
 version      = _{ "$version" ~ version_text ~ "$end" }
 
-timescale = _{ "$timescale" ~ scale_text ~ "$end" }
+timescale    = _{ "$timescale" ~ WHITESPACE* ~ scale_text ~ WHITESPACE* ~ "$end" }
 
 comment_text =  { header_text }
 vcd_comment  = _{ "$comment" ~ comment_text ~ "$end" }
@@ -24,8 +24,6 @@ header_section = _{
 }
 
 /* definition */
-module_var_name = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHA | ASCII_DIGIT | "_" | "(" | ")" | "." | "[" | "]" | "/" | "$" | "*")* }
-
 variable_type   = {
     "event"
   | "integer"
@@ -47,9 +45,9 @@ variable_type   = {
   | "wor"
 }
 variable_number = @{ ASCII_DIGIT+ }
-variable_ref    = @{
-    (ASCII_ALPHA | ASCII_DIGIT | "!" | "/" | "," | "@" | "'" | ":" | "~" | "#" | "*" | "(" | ")" | "+" | "{" | "}" | "$" | "%" | "[" | "]" | "`" | "\"" | "&" | ";" | "<" | ">" | "=" | "?" | "-" | "^" | "|" | "\\")+
-}
+id_char = { '!'..'~' }
+variable_ref = @{ id_char+ }
+module_var_name = @{ id_char+ }
 
 bus_slice_left  = @{ ASCII_DIGIT+ }
 bus_slice_right = @{ ASCII_DIGIT+ }

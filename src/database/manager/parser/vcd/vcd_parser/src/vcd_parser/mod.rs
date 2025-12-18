@@ -30,7 +30,20 @@ fn process_version(pair: Pair<Rule>, vcd_file_parser: &mut vcd_data::VCDFilePars
 
 /// process scale number.
 fn process_scale_number(pair: Pair<Rule>, vcd_file_parser: &mut vcd_data::VCDFileParser) {
-    let scale_number = pair.as_str().parse::<u32>().unwrap();
+    let raw = pair.as_str();
+
+    let scale_number = match raw.parse::<u32>() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "[vcd_parser] ERROR: parse scale_number failed: raw=`{}` rule={:?} err={}",
+                raw,
+                pair.as_rule(),
+                e
+            );
+            panic!("parse scale_number failed: raw=`{}` rule={:?} err={}", raw, pair.as_rule(), e);
+        }
+    };
     let vcd_file = vcd_file_parser.get_vcd_file();
     vcd_file.set_time_resolution(scale_number);
 }
@@ -62,36 +75,54 @@ fn process_comment(pair: Pair<Rule>, vcd_file_parser: &mut vcd_data::VCDFilePars
 
 /// process scope.
 fn process_open_scope(pair: Pair<Rule>, vcd_file_parser: &mut vcd_data::VCDFileParser) {
-    let mut inner_pairs = pair.into_inner().into_iter();
-    let pair_type = inner_pairs.next().unwrap();
-    let scope_type = pair_type.as_str();
+    let mut scope_type = String::new();
+    let mut module_name = String::new();
 
-    let pair_module = inner_pairs.next_back().unwrap();
-    let module_name = pair_module.as_str();
+    for p in pair.clone().into_inner() {
+        match p.as_rule() {
+            Rule::scope_type => scope_type = p.as_str().to_string(),
+            Rule::module_var_name => module_name = p.as_str().to_string(),
+            _ => {}
+        }
+    }
 
-    println!("scope module: {}", module_name);
+    if module_name.is_empty() {
+        eprintln!("[vcd_parser] warning: empty module name in $scope");
+        return;
+    }
 
-    let new_scope: Rc<RefCell<vcd_data::VCDScope>> = Rc::new(RefCell::new(
-        vcd_data::VCDScope::new(String::from(module_name)),
-    ));
-    let new_scope_copy = new_scope.clone();
+    let new_scope: Rc<RefCell<vcd_data::VCDScope>> =
+        Rc::new(RefCell::new(vcd_data::VCDScope::new(module_name)));
     new_scope.borrow_mut().set_scope_type(&scope_type);
 
-    if !vcd_file_parser.is_scope_empty() {
-        let scope_stack = vcd_file_parser.get_scope_stack();
-        let parent_scope = scope_stack.back_mut().unwrap();
-
-        new_scope
-            .borrow_mut()
-            .set_parent_scope(Rc::clone(&*parent_scope));
-
-        parent_scope.borrow_mut().add_child_scope(new_scope);
-
-        scope_stack.push_back(new_scope_copy);
-    } else {
-        vcd_file_parser.set_root_scope(new_scope);
+    if vcd_file_parser.is_scope_empty() {
+        vcd_file_parser.set_root_scope(new_scope.clone());
+        vcd_file_parser.get_scope_stack().push_back(new_scope);
+        return;
     }
-    
+
+    let parent_scope = {
+        let scope_stack = vcd_file_parser.get_scope_stack();
+        match scope_stack.back() {
+            Some(p) => p.clone(),
+            None => {
+                eprintln!(
+                    "[vcd_parser] warning: scope_stack empty while root exists; treat `{}` as root",
+                    new_scope.borrow().get_name()
+                );
+                vcd_file_parser.set_root_scope(new_scope.clone());
+                vcd_file_parser.get_scope_stack().push_back(new_scope);
+                return;
+            }
+        }
+    };
+
+    new_scope
+        .borrow_mut()
+        .set_parent_scope(parent_scope.clone());
+    parent_scope.borrow_mut().add_child_scope(new_scope.clone());
+
+    vcd_file_parser.get_scope_stack().push_back(new_scope);
 }
 
 /// process signal variable.
@@ -114,23 +145,68 @@ fn process_variable(pair: Pair<Rule>, vcd_file_parser: &mut vcd_data::VCDFilePar
                 vcd_signal.set_name(String::from(module_var_name));
             }
             Rule::bus_slice => {
-                let mut slice_pairs = inner_pair.into_inner().into_iter();
-                let slice_left_pair = slice_pairs.next().unwrap();
-                let slice_right_pair = slice_pairs.next_back().unwrap();
+                let raw = inner_pair.as_str().to_string();
 
-                let left_index = slice_left_pair.as_str().parse::<i32>().unwrap();
-                let right_index = slice_right_pair.as_str().parse::<i32>().unwrap();
+                let mut slice_pairs = inner_pair.into_inner();
 
-                vcd_signal.set_bus_index(left_index, right_index);
+                let left_pair = match slice_pairs.next() {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("[vcd_parser] warning: empty bus_slice, raw=`{}`", raw);
+                        return;
+                    }
+                };
+
+                let right_pair_opt = slice_pairs.next();
+
+                let left_str = left_pair.as_str().trim();
+                let left_index = match left_str.parse::<i32>() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "[vcd_parser] warning: invalid left index in bus_slice: raw=`{}` left=`{}` err={}",
+                            raw, left_str, e
+                        );
+                        return;
+                    }
+                };
+
+                if let Some(right_pair) = right_pair_opt {
+                    let right_str = right_pair.as_str().trim();
+                    let right_index = match right_str.parse::<i32>() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "[vcd_parser] warning: invalid right index in bus_slice: raw=`{}` right=`{}` err={}",
+                                raw, right_str, e
+                            );
+                            return;
+                        }
+                    };
+                    vcd_signal.set_bus_index(left_index, right_index);
+                } else {
+                    vcd_signal.set_bus_index(left_index, left_index);
+                }
             }
             _ => todo!(),
         }
     }
 
     let scope_stack = vcd_file_parser.get_scope_stack();
-    let the_scope = scope_stack.back_mut().unwrap();
+    let the_scope = {
+        let scope_stack = vcd_file_parser.get_scope_stack();
+        match scope_stack.back() {
+            Some(s) => s.clone(),
+            None => {
+                eprintln!("[vcd_parser] warning: `$var` encountered but scope_stack is empty; skip var");
+                return;
+            }
+        }
+    };
+
     vcd_signal.set_scope(the_scope.clone());
     the_scope.borrow_mut().add_scope_signal(vcd_signal);
+
 }
 
 /// process close scope.

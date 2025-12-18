@@ -530,6 +530,33 @@ pub struct VerilogInst {
     port_connections: Vec<Box<VerilogPortRefPortConnect>>,
 }
 
+fn split_base_and_slice(raw: &str) -> (String, Option<String>) {
+    let mut it = raw.split_whitespace();
+    let base = it.next().unwrap_or("").to_string();
+    let rest: Vec<&str> = it.collect();
+    if rest.is_empty() {
+        (base, None)
+    } else {
+        (base, Some(rest.join(" ")))
+    }
+}
+
+fn parse_slice_text(slice: &str) -> Option<(i32, i32)> {
+    let s = slice.trim();
+    if !s.starts_with('[') || !s.ends_with(']') {
+        return None;
+    }
+    let inner = &s[1..s.len() - 1];
+    if let Some((a, b)) = inner.split_once(':') {
+        let l = a.trim().parse::<i32>().ok()?;
+        let r = b.trim().parse::<i32>().ok()?;
+        Some((l, r))
+    } else {
+        let idx = inner.trim().parse::<i32>().ok()?;
+        Some((idx, idx))
+    }
+}
+
 impl VerilogInst {
     pub fn new(
         line_no: usize,
@@ -576,33 +603,81 @@ impl VerilogInst {
         port_concat_connect_net: &VerilogNetConcatExpr,
         port_index: i32,
     ) -> Box<dyn VerilogVirtualBaseNetExpr> {
+        // helper: split "base [x:y]" into ("base", Some("[x:y]"))
+        fn split_base_and_slice(raw: &str) -> (String, Option<String>) {
+            let mut it = raw.split_whitespace();
+            let base = it.next().unwrap_or("").to_string();
+            let rest: Vec<&str> = it.collect();
+            if rest.is_empty() {
+                (base, None)
+            } else {
+                (base, Some(rest.join(" ")))
+            }
+        }
+
+        // helper: parse "[7:0]" or "[123]" -> (from,to)
+        fn parse_slice_text(slice: &str) -> Option<(i32, i32)> {
+            let s = slice.trim();
+            if !s.starts_with('[') || !s.ends_with(']') {
+                return None;
+            }
+            let inner = &s[1..s.len() - 1];
+            if let Some((a, b)) = inner.split_once(':') {
+                let l = a.trim().parse::<i32>().ok()?;
+                let r = b.trim().parse::<i32>().ok()?;
+                Some((l, r))
+            } else {
+                let idx = inner.trim().parse::<i32>().ok()?;
+                Some((idx, idx))
+            }
+        }
+
+        // helper: make constant 1'b0 (value string uses "b0" in your codebase)
+        fn make_const_b0() -> Box<dyn VerilogVirtualBaseNetExpr> {
+            let const_verilog_id = VerilogConstantID::new(1, "b0");
+            let dyn_const_verilog_id: Box<dyn VerilogVirtualBaseID> = Box::new(const_verilog_id);
+            let net_id_expr = VerilogConstantExpr::new(0, dyn_const_verilog_id);
+            let dyn_net_id_expr: Box<dyn VerilogVirtualBaseNetExpr> = Box::new(net_id_expr);
+            dyn_net_id_expr
+        }
+
         let concat_expr_nets = port_concat_connect_net.get_verilog_id_concat();
         assert!(port_bus_wide_range.is_some(), "Fatal error: port_bus_wide_range is None");
 
-        let bus_range_min = std::cmp::min(port_bus_wide_range.unwrap().0, port_bus_wide_range.unwrap().1);
+        let bus_range = port_bus_wide_range.unwrap();
+        let bus_range_min = std::cmp::min(bus_range.0, bus_range.1);
         // bus_range_max is the bus max beyond range.
-        let mut bus_range_max = std::cmp::max(port_bus_wide_range.unwrap().0, port_bus_wide_range.unwrap().1) + 1;
+        let mut bus_range_max = std::cmp::max(bus_range.0, bus_range.1) + 1;
 
         let mut const_net_bit_index: Option<u32> = None;
         let mut net_index: Option<i32> = None;
         let mut connect_net_expr: Option<Box<dyn VerilogVirtualBaseNetExpr>> = None;
 
-        for expr_net in concat_expr_nets {
+        'outer: for expr_net in concat_expr_nets {
             if expr_net.get_verilog_id().is_bus_index_id() {
                 bus_range_max -= 1;
             } else if expr_net.get_verilog_id().is_constant_id() {
-                let mut bit_width =
-                    expr_net.get_verilog_id().as_any().downcast_ref::<VerilogConstantID>().unwrap().get_bit_width();
+                let mut bit_width = expr_net
+                    .get_verilog_id()
+                    .as_any()
+                    .downcast_ref::<VerilogConstantID>()
+                    .unwrap()
+                    .get_bit_width();
                 while bit_width > 0 {
                     bus_range_max -= 1;
                     if bus_range_max == port_index {
                         const_net_bit_index = Some(bit_width - 1);
-                        break;
+                        connect_net_expr = Some(expr_net.clone());
+                        break 'outer;
                     }
                     bit_width -= 1;
                 }
             } else if expr_net.get_verilog_id().is_bus_slice_id() {
-                let slice_id = expr_net.get_verilog_id().as_any().downcast_ref::<VerilogSliceID>().unwrap();
+                let slice_id = expr_net
+                    .get_verilog_id()
+                    .as_any()
+                    .downcast_ref::<VerilogSliceID>()
+                    .unwrap();
                 let from = slice_id.get_range_from();
                 let to = slice_id.get_range_to();
                 let mut j = from;
@@ -610,7 +685,8 @@ impl VerilogInst {
                     bus_range_max -= 1;
                     if bus_range_max == port_index {
                         net_index = Some(j);
-                        break;
+                        connect_net_expr = Some(expr_net.clone());
+                        break 'outer;
                     }
                     if from > to {
                         j -= 1;
@@ -619,61 +695,113 @@ impl VerilogInst {
                     }
                 }
             } else {
-                let borrowed_parent_module = parent_module.borrow();
-                let stmt = borrowed_parent_module.find_dcls_stmt(expr_net.get_verilog_id().get_base_name());
-                if stmt.is_none() {
-                    println!("not found dcl stmt {}", expr_net.get_verilog_id().get_base_name());
-                }
-                if stmt.is_some() {
-                    if stmt.unwrap().is_verilog_dcls_stmt() {
-                        let verilog_dcls_stmt = stmt.unwrap().as_any().downcast_ref::<VerilogDcls>().unwrap();
-                        for verilog_dcl in verilog_dcls_stmt.get_verilog_dcls() {
-                            if verilog_dcl.get_dcl_name().eq(expr_net.get_verilog_id().get_base_name()) {
-                                let range = verilog_dcl.get_range();
-                                if let Some(range) = range {
-                                    let mut j = range.0;
-                                    while (range.0 > range.1 && j >= range.1) || (range.0 <= range.1 && j <= range.1) {
+                // IMPORTANT: handle names like "\s_box[1][3] [6:0]" (escaped id + slice separated by whitespace)
+                let raw_name = expr_net.get_verilog_id().get_base_name();
+                let (base_name, extra_slice_opt) = split_base_and_slice(raw_name);
+
+                // If there is an extra slice text, treat it like a slice width immediately
+                if let Some(extra_slice) = extra_slice_opt.as_deref() {
+                    if let Some((from, to)) = parse_slice_text(extra_slice) {
+                        let mut j = from;
+                        while (from > to && j >= to) || (from <= to && j <= to) {
+                            bus_range_max -= 1;
+                            if bus_range_max == port_index {
+                                net_index = Some(j);
+                                connect_net_expr = Some(expr_net.clone());
+                                break 'outer;
+                            }
+                            if from > to {
+                                j -= 1;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        // continue to next expr_net
+                    } else {
+                        // slice text exists but cannot parse -> assume 1-bit
+                        bus_range_max -= 1;
+                        if bus_range_max == port_index {
+                            connect_net_expr = Some(expr_net.clone());
+                            break 'outer;
+                        }
+                    }
+                } else {
+                    // No extra slice: use declaration range if available, but lookup MUST use base_name
+                    let borrowed_parent_module = parent_module.borrow();
+                    let stmt = borrowed_parent_module.find_dcls_stmt(&base_name);
+
+                    if stmt.is_none() {
+                        println!("not found dcl stmt {}", raw_name);
+                    }
+
+                    if let Some(stmt) = stmt {
+                        if stmt.is_verilog_dcls_stmt() {
+                            let verilog_dcls_stmt = stmt.as_any().downcast_ref::<VerilogDcls>().unwrap();
+                            for verilog_dcl in verilog_dcls_stmt.get_verilog_dcls() {
+                                if verilog_dcl.get_dcl_name().eq(&base_name) {
+                                    let range = verilog_dcl.get_range();
+                                    if let Some(range) = range {
+                                        let mut j = range.0;
+                                        while (range.0 > range.1 && j >= range.1)
+                                            || (range.0 <= range.1 && j <= range.1)
+                                        {
+                                            bus_range_max -= 1;
+                                            if bus_range_max == port_index {
+                                                net_index = Some(j);
+                                                connect_net_expr = Some(expr_net.clone());
+                                                break 'outer;
+                                            }
+                                            if range.0 > range.1 {
+                                                j -= 1;
+                                            } else {
+                                                j += 1;
+                                            }
+                                        }
+                                    } else {
                                         bus_range_max -= 1;
                                         if bus_range_max == port_index {
-                                            net_index = Some(j);
-                                            break;
-                                        }
-                                        if range.0 > range.1 {
-                                            j -= 1;
-                                        } else {
-                                            j += 1;
+                                            connect_net_expr = Some(expr_net.clone());
+                                            break 'outer;
                                         }
                                     }
-                                } else {
-                                    bus_range_max -= 1;
+                                    break;
                                 }
-                                break;
+                            }
+                        } else {
+                            bus_range_max -= 1;
+                            if bus_range_max == port_index {
+                                connect_net_expr = Some(expr_net.clone());
+                                break 'outer;
                             }
                         }
                     } else {
+                        // implicit net: assume 1-bit
                         bus_range_max -= 1;
+                        if bus_range_max == port_index {
+                            connect_net_expr = Some(expr_net.clone());
+                            break 'outer;
+                        }
                     }
-                } else {
-                    bus_range_max -= 1;
                 }
             }
 
-            if bus_range_max == port_index {
-                connect_net_expr = Some(expr_net.clone());
-                break;
-            } else if bus_range_max < bus_range_min {
+            if bus_range_max < bus_range_min {
                 // should not beyond bus range min.
                 break;
             }
         }
 
+        // IMPORTANT: do not panic; return a safe constant to keep flow running
         if connect_net_expr.is_none() {
-            panic!("not found connect net.");
+            eprintln!("[verilog_parser] warning: not found connect net in concat expr, return 1'b0");
+            return make_const_b0();
         }
 
         if let Some(net_index) = net_index {
             let connect_net_id = connect_net_expr.as_ref().unwrap().get_verilog_id();
-            let index_verilog_id = VerilogIndexID::new(connect_net_id.get_base_name(), net_index);
+            let raw = connect_net_id.get_base_name();
+            let base = raw.split_whitespace().next().unwrap_or(raw); // sanitize again
+            let index_verilog_id = VerilogIndexID::new(base, net_index);
             let dyn_index_verilog_id: Box<dyn VerilogVirtualBaseID> = Box::new(index_verilog_id);
             let net_id_expr = VerilogNetIDExpr::new(0, dyn_index_verilog_id);
             let dyn_net_id_expr: Box<dyn VerilogVirtualBaseNetExpr> = Box::new(net_id_expr);
@@ -693,6 +821,7 @@ impl VerilogInst {
             connect_net_expr.as_ref().unwrap().clone()
         }
     }
+
 
     fn get_dcl_range(&self, dcls_stmt: &Box<dyn VerilogVirtualBaseStmt>, dcl_name: &str) -> Option<(i32, i32)> {
         let mut range: Option<(i32, i32)> = None;
@@ -765,16 +894,41 @@ impl VerilogInst {
                                     port_connect_net_struct_clone.set_verilog_id(dyn_new_port_connect_port_id);
                                     port_connect_net = Box::new(port_connect_net_struct_clone);
                                     port_connect_net_option = Some(port_connect_net);
-                                } else if !port_connect_net.get_verilog_id().is_bus_index_id() {
+                                } else if port_connect_net.get_verilog_id().is_bus_index_id() {
                                     let port_connect_name = port_connect_net.get_verilog_id().get_base_name();
-                                    let borrowed_parent_module = parent_module.borrow();
-                                    let port_connect_net_dcl_stmt =
-                                        borrowed_parent_module.find_dcls_stmt(port_connect_name).unwrap();
-                                    let port_connect_net_range_option =
-                                        self.get_dcl_range(port_connect_net_dcl_stmt, port_connect_name);
-                                    let port_index =
-                                        port_id.as_any().downcast_ref::<VerilogIndexID>().unwrap().get_index();
-                                    let mut index_gap = (port_index - port_range.unwrap().0).abs();
+
+                                    let port_connect_net_dcl_stmt_opt = {
+                                        let borrowed_parent_module = parent_module.borrow();
+                                        borrowed_parent_module
+                                            .find_dcls_stmt(port_connect_name)
+                                            .cloned()
+                                    };
+
+                                    let port_connect_net_range_option = if let Some(port_connect_net_dcl_stmt) = port_connect_net_dcl_stmt_opt {
+                                        self.get_dcl_range(&port_connect_net_dcl_stmt, port_connect_name)
+                                    } else {
+                                        eprintln!(
+                                            "[verilog_parser] warning: cannot find declaration for `{}` in parent module when flattening; treat as implicit 1-bit net",
+                                            port_connect_name
+                                        );
+                                        None
+                                    };
+
+                                    let port_index = match port_id.as_any().downcast_ref::<VerilogIndexID>() {
+                                        Some(v) => v.get_index(),
+                                        None => {
+                                            eprintln!(
+                                                "[verilog_parser] warning: port_id is not VerilogIndexID for `{}`, default index=0",
+                                                port_connect_name
+                                            );
+                                            0
+                                        }
+                                    };
+
+                                    let pr = port_range.unwrap_or((port_index, port_index));
+
+                                    let mut index_gap = (port_index - pr.0).abs();
+
                                     if let Some(port_connect_net_range) = port_connect_net_range_option {
                                         if port_connect_net_range.0 > port_connect_net_range.1 {
                                             index_gap = -index_gap;

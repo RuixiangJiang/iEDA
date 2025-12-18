@@ -340,7 +340,10 @@ int Str::noCaseCmp(const char* lhs, const char* rhs)
  */
 bool Str::equal(const char* lhs, const char* rhs)
 {
-  return (0 == std::strcmp(lhs, rhs));
+  if (lhs == nullptr || rhs == nullptr) {
+    return false;
+  }
+  return std::strcmp(lhs, rhs) == 0;
 }
 
 /**

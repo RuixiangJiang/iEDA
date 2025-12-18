@@ -1,8 +1,8 @@
 decimal_digits  = _{ ASCII_DIGIT }
 // bus_index  = _{ "[" ~ decimal_digits+ ~ "]" }
-range_from = { decimal_digits+ }
-range_to = { decimal_digits+ }
-bus_slice  = { "[" ~ range_from ~ ":" ~ range_to ~ "]" }
+range_from = @{ decimal_digits+ }
+range_to   = @{ decimal_digits+ }
+bus_slice  = { "[" ~ range_from ~ (":" ~ range_to)? ~ "]" }
 
 scalar_constant = { "1'b0" | "1'b1" | "1'h0" | "1'h1" | "1'B0" | "1'B1" | "'b0" | "'b1" | "'B0" | "'B1" | "1" | "0" | "2'b00"}
 
@@ -17,8 +17,8 @@ char = _{ no_equal_char | "=" }
 yosys_hierarchy_declaration = {"(* top =" ~ decimal_digits ~ "*)" }
 
 //(assign_port_or_wire_id donnot contain the whitespace.)
-assign_port_or_wire_id = @{ (char+ ~ " " ~ no_equal_char+) | char+ } 
-port_or_wire_id = @{ (char+ ~ " " ~ char+) | char+ }
+assign_port_or_wire_id = @{ (char+ ~ WHITESPACE+ ~ no_equal_char+) | char+ }
+port_or_wire_id = @{ (char+ ~ WHITESPACE+ ~ char+) | char+ }
 port_list = { port_or_wire_id ~ ("," ~ port_or_wire_id)* }
 // To do (.v before DC)
 // port_bus_list 
@@ -28,7 +28,7 @@ next_wire_list_with_scalar_constant = _{ (("," ~ scalar_constant) | ("," ~ port_
 wire_list_with_scalar_constant = _{ first_wire_list_with_scalar_constant ~ next_wire_list_with_scalar_constant }
 
 cell_id = { char+ }
-inst_id =  @{ (char+ ~ " " ~ char+) | char+  }
+inst_id = @{ (char+ ~ WHITESPACE+ ~ char+) | char+ }
 module_id = { char+ }
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 semicolon_opt = _{ ";" }

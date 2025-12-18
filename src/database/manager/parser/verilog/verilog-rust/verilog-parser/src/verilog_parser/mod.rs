@@ -23,6 +23,7 @@ fn process_module_id(pair: Pair<Rule>) -> Result<&str, pest::error::Error<Rule>>
     match pair_clone.as_rule() {
         Rule::module_id => {
             let module_name = pair_clone.as_str();
+            eprintln!("module name: {}", module_name);
             Ok(module_name)
         }
         _ => Err(pest::error::Error::new_from_span(
