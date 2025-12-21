@@ -278,7 +278,7 @@ $var wire      1 n"   busy  $end
 $var reg      128 o"   current_text_in [127:0] $end
 $var reg      128 p"   current_key [127:0] $end
 
-$scope module uut $end
+$scope module aes $end
 $var wire      1 q"   resetn  $end
 $var wire      1 r"   clock  $end
 $var wire      1 s"   enc_dec  $end
